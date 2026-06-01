@@ -1,0 +1,23 @@
+# Environment
+.env
+
+# Python
+backend/.venv/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/**/*.pyc
+*.pyc
+
+# User-specific runtime files (not for git)
+backend/config.json
+backend/cvs/
+backend/seen_urls.json
+backend/Outreach_Targets_Pipeline.xlsx
+backend/cookies/
+
+# Node
+frontend/node_modules/
+frontend/dist/
+
+# Scrapling / misc
+backend/.scrapling/
