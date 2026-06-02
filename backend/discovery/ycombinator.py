@@ -16,10 +16,10 @@ from tavily import TavilyClient
 
 
 def _is_yc_job(url: str) -> bool:
-    """Filter for actual job listing pages."""
+    """Filter for actual job listing pages (not company profile pages)."""
     if "workatastartup.com" not in url:
         return False
-    return "/jobs/" in url or "/companies/" in url
+    return "/jobs/" in url
 
 
 def _build_queries(config: "AppConfig") -> list[str]:
@@ -52,7 +52,7 @@ async def scrape_ycombinator(
             break
         logs.append(f"[YC] Tavily: {query[:65]}…")
         try:
-            results = client.search(query, max_results=10)
+            results = await asyncio.to_thread(client.search, query, max_results=10)
             found = 0
             for r in results.get("results", []):
                 url = r.get("url", "")

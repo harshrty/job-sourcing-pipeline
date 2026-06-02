@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 CONFIG_PATH = Path(__file__).parent / "config.json"
 
@@ -49,6 +49,29 @@ class AppConfig(BaseModel):
     cities: list[str] = ["Bangalore"]
     tech_stack: list[str] = DEFAULT_TECH_STACK
     cvs: list[CVMeta] = []
+    config_version: int = 1
+
+    @field_validator("experience_max_years")
+    @classmethod
+    def exp_years_positive(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("experience_max_years must be >= 0")
+        return v
+
+    @field_validator("cities")
+    @classmethod
+    def cities_not_empty(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError("cities must have at least one entry")
+        return v
+
+    @field_validator("tech_stack")
+    @classmethod
+    def tech_stack_valid(cls, v: list[str]) -> list[str]:
+        cleaned = [t.strip() for t in v if t.strip()]
+        if not cleaned:
+            raise ValueError("tech_stack must have at least one entry")
+        return cleaned
 
 
 # ---------------------------------------------------------------------------

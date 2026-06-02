@@ -21,3 +21,4 @@ frontend/dist/
 
 # Scrapling / misc
 backend/.scrapling/
+backend/pipeline.db

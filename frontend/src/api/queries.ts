@@ -2,17 +2,19 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from './client';
 
 export interface Lead {
-  Company: string;
-  Role: string;
-  'Job URL': string;
-  'Target Name': string;
-  'Target LinkedIn': string;
-  'Tech Stack': string;
-  'CV ID': string;
-  'DM Draft': string;
-  Status: string;
-  'Date Added': string;
-  row_index: number;
+  id: number;
+  company: string;
+  role: string;
+  job_url: string;
+  target_name: string;
+  target_linkedin: string;
+  tech_stack: string;
+  cv_id: string;
+  dm_draft: string;
+  dm_edited: string;
+  status: string;
+  date_added: string;
+  updated_at: string;
 }
 
 export interface TriggerResult {
@@ -22,14 +24,33 @@ export interface TriggerResult {
   logs: string[];
 }
 
+export interface LeadsResponse {
+  leads: Lead[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface LeadFilters {
+  status?: string;
+  company?: string;
+  page?: number;
+}
+
 export const LEADS_KEY = ['leads'] as const;
 
-export const useLeads = () =>
+export const useLeads = (filters?: LeadFilters) =>
   useQuery({
-    queryKey: LEADS_KEY,
+    queryKey: [...LEADS_KEY, filters],
     queryFn: async () => {
-      const { data } = await apiClient.get<{ leads: Lead[] }>('/api/leads');
-      return data.leads;
+      const { data } = await apiClient.get<LeadsResponse>('/api/leads', {
+        params: {
+          status: filters?.status || undefined,
+          company: filters?.company || undefined,
+          page: filters?.page || 1,
+        },
+      });
+      return data;
     },
     refetchInterval: 8_000,
     staleTime: 4_000,
@@ -51,8 +72,21 @@ export const useTriggerPipeline = () => {
 export const useApproveLead = () => {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (rowIndex: number) => {
-      const { data } = await apiClient.post('/api/leads/approve', { row_index: rowIndex });
+    mutationFn: async (id: number) => {
+      const { data } = await apiClient.post('/api/leads/approve', { id });
+      return data;
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: LEADS_KEY });
+    },
+  });
+};
+
+export const useUpdateDM = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ id, dm_edited }: { id: number; dm_edited: string }) => {
+      const { data } = await apiClient.put(`/api/leads/${id}/dm`, { dm_edited });
       return data;
     },
     onSuccess: () => {

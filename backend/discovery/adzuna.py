@@ -53,39 +53,48 @@ async def scrape_adzuna(
                     break
                 logs.append(f"[Adzuna] Searching: {tech} in {city}")
                 try:
-                    r = await client.get(
-                        _BASE_URL.format(page=1),
-                        params={
-                            "app_id": app_id,
-                            "app_key": app_key,
-                            "what": tech,
-                            "where": where,
-                            "max_days_old": 7,
-                            "results_per_page": 10,
-                            "content-type": "application/json",
-                        },
-                    )
-                    if r.status_code != 200:
-                        logs.append(f"[Adzuna] HTTP {r.status_code}")
-                        continue
-
-                    data = r.json()
                     found = 0
-                    for job in data.get("results", []):
-                        url = job.get("redirect_url", "")
-                        if not url or url in seen:
-                            continue
-                        title = job.get("title", "")
-                        company = job.get("company", {}).get("display_name", "")
-                        description = job.get("description", "")[:300]
-                        seen[url] = {
-                            "url": url,
-                            "title": f"{title} at {company} - Adzuna" if company else title,
-                            "snippet": description,
-                        }
-                        found += 1
+                    for page_num in range(1, 4):  # fetch up to 3 pages
                         if len(seen) >= max_results:
                             break
+                        r = await client.get(
+                            _BASE_URL.format(page=page_num),
+                            params={
+                                "app_id": app_id,
+                                "app_key": app_key,
+                                "what": tech,
+                                "where": where,
+                                "max_days_old": 7,
+                                "results_per_page": 10,
+                                "content-type": "application/json",
+                            },
+                        )
+                        if r.status_code != 200:
+                            logs.append(f"[Adzuna] HTTP {r.status_code}")
+                            break
+
+                        data = r.json()
+                        page_results = data.get("results", [])
+                        if not page_results:
+                            break  # no more pages
+
+                        for job in page_results:
+                            url = job.get("redirect_url", "")
+                            if not url or url in seen:
+                                continue
+                            title = job.get("title", "")
+                            company = job.get("company", {}).get("display_name", "")
+                            description = job.get("description", "")[:300]
+                            seen[url] = {
+                                "url": url,
+                                "title": f"{title} at {company} - Adzuna" if company else title,
+                                "snippet": description,
+                            }
+                            found += 1
+                            if len(seen) >= max_results:
+                                break
+
+                        await asyncio.sleep(0.3)
 
                     logs.append(f"[Adzuna] {found} jobs for {tech}/{city}, total: {len(seen)}")
 

@@ -1,14 +1,17 @@
-import { KeyboardEvent, useEffect, useState } from 'react';
+import { KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { Loader2, Play, Search, Settings, Zap } from 'lucide-react';
 import { useDiscover, useDiscoveryStatus, useTriggerPipeline, LEADS_KEY } from '../api/queries';
 import { usePipelineStore } from '../store/usePipelineStore';
 import { useSettingsStore } from '../store/useSettingsStore';
+import { useToast } from '../hooks/useToast';
 import { useQueryClient } from '@tanstack/react-query';
 
 export const PipelineControls = () => {
   const [url, setUrl] = useState('');
   const [discovering, setDiscovering] = useState(false);
   const qc = useQueryClient();
+  const toast = useToast();
+  const prevLogCountRef = useRef(0);
 
   const { mutateAsync: trigger, isPending } = useTriggerPipeline();
   const { mutateAsync: startDiscover } = useDiscover();
@@ -20,9 +23,22 @@ export const PipelineControls = () => {
   useEffect(() => {
     if (discovering && discStatus && !discStatus.running && discStatus.finished_at) {
       setDiscovering(false);
+      prevLogCountRef.current = 0;
       qc.invalidateQueries({ queryKey: LEADS_KEY });
     }
   }, [discovering, discStatus, qc]);
+
+  // Stream discovery logs into the LogViewer in real-time
+  useEffect(() => {
+    if (discovering && discStatus?.logs) {
+      const newLines = discStatus.logs.slice(prevLogCountRef.current);
+      newLines.forEach(addLog);
+      prevLogCountRef.current = discStatus.logs.length;
+    }
+    if (!discovering) {
+      prevLogCountRef.current = 0;
+    }
+  }, [discStatus?.logs, discovering, addLog]);
 
   const run = async () => {
     const trimmed = url.trim();
@@ -41,7 +57,9 @@ export const PipelineControls = () => {
           : `✗ Rejected: ${result.rejection_reason || 'Not a match.'}`,
       );
     } catch (err: unknown) {
-      addLog(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      addLog(`ERROR: ${msg}`);
+      toast(`Pipeline failed: ${msg}`);
     } finally {
       setRunning(false);
     }
@@ -50,10 +68,13 @@ export const PipelineControls = () => {
   const discover = async () => {
     if (discovering || isPending) return;
     try {
+      clearLogs();
       await startDiscover();
       setDiscovering(true);
+      addLog('Discovery started — scanning 8 platforms…');
     } catch (err: unknown) {
-      console.error('Discover failed to start:', err);
+      const msg = err instanceof Error ? err.message : String(err);
+      toast(`Discovery failed to start: ${msg}`);
     }
   };
 
@@ -61,12 +82,16 @@ export const PipelineControls = () => {
     if (e.key === 'Enter') run();
   };
 
+  // Guard against division-by-zero when new=0
+  const pct =
+    discStatus && discStatus.new > 0
+      ? Math.round((discStatus.processed / discStatus.new) * 100)
+      : 0;
+
   const discoverLabel = () => {
     if (!discovering) return 'Discover Jobs';
-    if (!discStatus) return 'Scanning…';
-    const { found, processed, new: newCount } = discStatus;
-    if (found === 0) return 'Scanning platforms…';
-    return `${processed}/${newCount} processed · ${discStatus.matched} matched`;
+    if (!discStatus || discStatus.found === 0) return 'Scanning platforms…';
+    return `${discStatus.processed}/${discStatus.new} processed · ${discStatus.matched} matched`;
   };
 
   return (
@@ -125,20 +150,22 @@ export const PipelineControls = () => {
           </button>
         </div>
 
-        {/* Row 2: discovery progress bar (only while running) */}
-        {discovering && discStatus && discStatus.new > 0 && (
+        {/* Row 2: discovery progress bar (shows while scanning, even before new count) */}
+        {discovering && discStatus && (
           <div className="flex items-center gap-3 text-xs text-gray-400">
             <span className="whitespace-nowrap">
-              LinkedIn · Naukri · Wellfound · RemoteOK · YC · Adzuna
+              LinkedIn · Naukri · Wellfound · RemoteOK · YC · Adzuna · Indeed · Internshala
             </span>
             <div className="relative flex-1 overflow-hidden rounded-full bg-gray-700 h-1.5">
               <div
                 className="h-full rounded-full bg-emerald-500 transition-all duration-500"
-                style={{ width: `${Math.round((discStatus.processed / discStatus.new) * 100)}%` }}
+                style={{ width: `${pct}%` }}
               />
             </div>
             <span className="whitespace-nowrap">
-              {discStatus.found} found · {discStatus.new} new · {discStatus.matched} matched
+              {discStatus.new > 0
+                ? `${discStatus.found} found · ${discStatus.new} new · ${discStatus.matched} matched`
+                : 'Scanning…'}
             </span>
           </div>
         )}

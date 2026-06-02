@@ -1,31 +1,50 @@
 import { useState } from 'react';
 import { CheckCircle, Copy, ExternalLink, Loader2 } from 'lucide-react';
-import { Lead, useApproveLead } from '../api/queries';
+import { Lead, useApproveLead, useUpdateDM } from '../api/queries';
+import { useToast } from '../hooks/useToast';
 
 interface Props {
   lead: Lead;
 }
 
 export const LeadCard = ({ lead }: Props) => {
-  const [dmText, setDmText] = useState(lead['DM Draft'] ?? '');
+  const toast = useToast();
+  const [dmText, setDmText] = useState(lead.dm_edited || lead.dm_draft || '');
   const [copied, setCopied] = useState(false);
   const { mutateAsync: approve, isPending } = useApproveLead();
+  const { mutate: saveDM } = useUpdateDM();
 
-  const techs = (lead['Tech Stack'] ?? '')
+  const techs = (lead.tech_stack ?? '')
     .split(',')
     .map((t) => t.trim())
     .filter(Boolean);
 
-  const isApproved = lead.Status === 'Approved';
+  const isApproved = lead.status === 'Approved';
 
   const handleApproveAndCopy = async () => {
-    await approve(lead.row_index);
     try {
-      await navigator.clipboard.writeText(dmText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2500);
-    } catch {
-      // Clipboard may be unavailable in insecure contexts — silently ignore
+      await approve(lead.id);
+      try {
+        await navigator.clipboard.writeText(dmText);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2500);
+      } catch {
+        // Clipboard unavailable in insecure contexts — silently ignore
+      }
+    } catch (err) {
+      toast(`Failed to approve: ${err instanceof Error ? err.message : 'Unknown error'}`);
+    }
+  };
+
+  const handleDMBlur = () => {
+    const original = lead.dm_edited || lead.dm_draft || '';
+    if (dmText !== original) {
+      saveDM(
+        { id: lead.id, dm_edited: dmText },
+        {
+          onError: () => toast('Failed to save DM draft'),
+        },
+      );
     }
   };
 
@@ -39,12 +58,12 @@ export const LeadCard = ({ lead }: Props) => {
     >
       {/* Header */}
       <div>
-        <h3 className="text-base font-semibold leading-snug text-white">{lead.Role}</h3>
+        <h3 className="text-base font-semibold leading-snug text-white">{lead.role}</h3>
         <div className="mt-0.5 flex items-center gap-2">
-          <p className="text-sm text-gray-400">{lead.Company}</p>
-          {lead['Job URL'] && (
+          <p className="text-sm text-gray-400">{lead.company}</p>
+          {lead.job_url && (
             <a
-              href={lead['Job URL']}
+              href={lead.job_url}
               target="_blank"
               rel="noopener noreferrer"
               className="text-blue-400 transition-colors hover:text-blue-300"
@@ -71,12 +90,12 @@ export const LeadCard = ({ lead }: Props) => {
       )}
 
       {/* Target persona */}
-      {lead['Target Name'] && (
+      {lead.target_name && (
         <div className="flex items-center gap-1.5 text-sm">
-          <span className="text-gray-300">{lead['Target Name']}</span>
-          {lead['Target LinkedIn'] && (
+          <span className="text-gray-300">{lead.target_name}</span>
+          {lead.target_linkedin && (
             <a
-              href={lead['Target LinkedIn']}
+              href={lead.target_linkedin}
               target="_blank"
               rel="noopener noreferrer"
               className="ml-auto text-blue-400 transition-colors hover:text-blue-300"
@@ -88,12 +107,13 @@ export const LeadCard = ({ lead }: Props) => {
         </div>
       )}
 
-      {/* Editable DM */}
+      {/* Editable DM — auto-saves on blur */}
       <div>
         <label className="mb-1 block text-xs text-gray-500">DM Draft</label>
         <textarea
           value={dmText}
           onChange={(e) => setDmText(e.target.value)}
+          onBlur={handleDMBlur}
           rows={4}
           maxLength={300}
           className="w-full resize-none rounded-lg border border-gray-600 bg-gray-700 p-3 text-sm text-gray-200 transition focus:border-blue-500 focus:outline-none"
@@ -110,11 +130,11 @@ export const LeadCard = ({ lead }: Props) => {
               : 'bg-yellow-900/70 text-yellow-300'
           }`}
         >
-          {lead.Status ?? 'Awaiting Review'}
+          {lead.status ?? 'Awaiting Review'}
         </span>
-        {lead['CV ID'] && (
+        {lead.cv_id && (
           <span className="rounded-full bg-gray-700 px-2.5 py-0.5 text-xs text-gray-400">
-            {lead['CV ID']}
+            {lead.cv_id}
           </span>
         )}
       </div>

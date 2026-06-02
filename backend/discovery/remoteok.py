@@ -31,6 +31,21 @@ _TAG_MAP: dict[str, str] = {
     "javascript": "javascript",
     "fullstack": "fullstack",
     "full stack": "fullstack",
+    "docker": "docker",
+    "kubernetes": "kubernetes",
+    "devops": "devops",
+    "rust": "rust",
+    "golang": "golang",
+    "go": "golang",
+    "vue": "vue",
+    "angular": "angular",
+    "nextjs": "nextjs",
+    "next.js": "nextjs",
+    "postgresql": "postgresql",
+    "postgres": "postgresql",
+    "aws": "aws",
+    "django": "django",
+    "flask": "python",
 }
 
 _ONE_WEEK_SECS = 7 * 24 * 3600

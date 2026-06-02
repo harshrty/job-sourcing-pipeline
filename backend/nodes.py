@@ -1,6 +1,6 @@
+import asyncio
 import os
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Callable
 
 from dotenv import load_dotenv
@@ -8,36 +8,22 @@ from langchain_groq import ChatGroq
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage, SystemMessage
 from playwright.async_api import (
-    async_playwright,
+    Browser,
     Error as PlaywrightError,
     TimeoutError as PlaywrightTimeoutError,
+    async_playwright,
 )
 from playwright_stealth import Stealth
-import openpyxl
-from openpyxl.styles import Alignment, Font, PatternFill
 from tavily import TavilyClient
 
 from config import load_config
 from cv_manager import get_cv_text
+from db import get_db
 from prompts import build_gatekeeper_prompt, build_strategist_prompt, build_outreach_prompt
 from schemas import CVSelection, GatekeeperEval, ReconOutreach
 from state import PipelineState
 
 load_dotenv()
-
-XLSX_PATH = Path(__file__).parent / "Outreach_Targets_Pipeline.xlsx"
-XLSX_HEADERS = [
-    "Company",
-    "Role",
-    "Job URL",
-    "Target Name",
-    "Target LinkedIn",
-    "Tech Stack",
-    "CV ID",
-    "DM Draft",
-    "Status",
-    "Date Added",
-]
 
 _ANTI_BOT_MARKERS = (
     "captcha",
@@ -63,10 +49,7 @@ class KeyPool:
 
     When a rate-limit / quota error is caught, call .rotate() to shift to
     the next key. The pool wraps around so all keys are tried before giving up.
-
-    Legitimate multi-key examples:
-      • You + a friend each created one free Groq account → 2 keys
-      • Two Google accounts both have Google AI Studio enabled → 2 keys
+    Uses asyncio.Lock so concurrent coroutines don't corrupt the rotation index.
     """
 
     _RATE_LIMIT_MARKERS = (
@@ -93,14 +76,16 @@ class KeyPool:
                 f"No API keys found. Set {env_prefix} (or {env_prefix}_1, _2 …) in .env"
             )
         self._idx = 0
+        self._lock = asyncio.Lock()
 
     @property
     def current(self) -> str:
         return self._keys[self._idx]
 
-    def rotate(self) -> str:
-        self._idx = (self._idx + 1) % len(self._keys)
-        return self._keys[self._idx]
+    async def rotate(self) -> str:
+        async with self._lock:
+            self._idx = (self._idx + 1) % len(self._keys)
+            return self._keys[self._idx]
 
     def is_rate_limit(self, exc: Exception) -> bool:
         err = str(exc).lower()
@@ -110,7 +95,7 @@ class KeyPool:
         return len(self._keys)
 
     def __repr__(self) -> str:
-        return f"KeyPool(prefix={self._prefix!r}, keys={len(self._keys)}, idx={self._idx})"
+        return f"KeyPool(prefix={self._prefix!r}, keys={len(self._keys)})"
 
 
 # Lazy singletons — initialised on first node call so import never fails
@@ -131,6 +116,57 @@ def _google() -> KeyPool:
     if _google_pool is None:
         _google_pool = KeyPool("GOOGLE_API_KEY")
     return _google_pool
+
+
+# ---------------------------------------------------------------------------
+# Persistent Playwright browser singleton
+# ---------------------------------------------------------------------------
+
+_pw_instance = None
+_pw_browser: Browser | None = None
+_pw_lock = asyncio.Lock()
+
+
+async def _get_browser() -> Browser:
+    """Return the shared Playwright browser, launching it if needed or reconnecting if closed."""
+    global _pw_instance, _pw_browser
+    async with _pw_lock:
+        if _pw_browser and _pw_browser.is_connected():
+            return _pw_browser
+        if _pw_instance:
+            try:
+                await _pw_instance.stop()
+            except Exception:
+                pass
+        _pw_instance = await async_playwright().start()
+        _pw_browser = await _pw_instance.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+            ],
+        )
+        return _pw_browser
+
+
+async def close_browser() -> None:
+    """Graceful shutdown — called from FastAPI lifespan."""
+    global _pw_instance, _pw_browser
+    if _pw_browser:
+        try:
+            await _pw_browser.close()
+        except Exception:
+            pass
+        _pw_browser = None
+    if _pw_instance:
+        try:
+            await _pw_instance.stop()
+        except Exception:
+            pass
+        _pw_instance = None
 
 
 # ---------------------------------------------------------------------------
@@ -163,16 +199,14 @@ async def _call_with_rotation(
             if pool.is_rate_limit(exc):
                 last_exc = exc
                 if attempt < len(pool) - 1:
-                    pool.rotate()
+                    await pool.rotate()
                     logs = _log(
                         logs,
                         f"{label}: rate limit on key {attempt + 1}/{len(pool)} — rotating…",
                     )
-                # else: fall through and raise below
             else:
                 raise  # non-quota error — surface immediately
 
-    # All keys exhausted
     raise RuntimeError(
         f"{label}: all {len(pool)} key(s) hit their quota. "
         f"Add more keys or wait for the daily reset. Last error: {last_exc}"
@@ -219,7 +253,6 @@ def _parse_naukri_page_title(title: str) -> tuple[str, str]:
     parts = [p.strip() for p in title.split(" - ")]
     if len(parts) >= 3:
         last = parts[-1].lower()
-        # Last segment is often the experience string
         company = parts[-2] if ("year" in last or "yr" in last or "fresher" in last) else parts[-1]
         role = parts[0].split(",")[0].strip()
         return role, company
@@ -239,8 +272,7 @@ async def _jina_scrape(url: str) -> tuple[str, str, str] | None:
             return None
         text = r.text
         # Jina always starts with "Title: ..." for successfully fetched pages.
-        # If that header is missing, the page was redirected (e.g. Naukri sends
-        # expired listings to the homepage) — bail out rather than returning junk.
+        # If that header is missing, the page was redirected — bail out.
         if "Title:" not in text[:300]:
             return None
         raw_title = "Unknown Role"
@@ -253,7 +285,6 @@ async def _jina_scrape(url: str) -> tuple[str, str, str] | None:
         else:
             description = text
 
-        # Site-specific title parsing
         if "naukri.com" in url:
             title, company = _parse_naukri_page_title(raw_title)
         else:
@@ -281,75 +312,61 @@ async def node_scrape(state: PipelineState) -> dict[str, Any]:
             "logs": logs,
         }
 
-    # ── Primary: Playwright ───────────────────────────────────────────────────
+    # ── Primary: Playwright (reuses persistent browser singleton) ─────────────
     playwright_error: str | None = None
+    ctx = None
     try:
-        async with async_playwright() as pw:
-            browser = await pw.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-gpu"],
-            )
-            ctx = await browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/121.0.0.0 Safari/537.36"
-                ),
-                viewport={"width": 1280, "height": 800},
-                locale="en-US",
-                timezone_id="America/New_York",
-            )
-            page = await ctx.new_page()
-            await Stealth().apply_stealth_async(page)
+        browser = await _get_browser()
+        ctx = await browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+            viewport={"width": 1280, "height": 800},
+            locale="en-US",
+            timezone_id="Asia/Kolkata",
+        )
+        page = await ctx.new_page()
+        await Stealth().apply_stealth_async(page)
 
-            try:
-                await page.goto(url, wait_until="networkidle", timeout=30_000)
-            except PlaywrightTimeoutError:
-                logs = _log(logs, "Timeout on networkidle — retrying with domcontentloaded")
-                await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        except PlaywrightTimeoutError:
+            logs = _log(logs, "Timeout on domcontentloaded — continuing with partial load")
 
-            page_content = (await page.content()).lower()
-            if any(marker in page_content for marker in _ANTI_BOT_MARKERS):
-                raise RuntimeError("Anti-bot / CAPTCHA wall detected. Human verification required.")
+        page_content = (await page.content()).lower()
+        if any(marker in page_content for marker in _ANTI_BOT_MARKERS):
+            raise RuntimeError("Anti-bot / CAPTCHA wall detected.")
 
-            title: str = await page.evaluate(
-                """() => {
-                    const sels = ['h1.job-title','[data-testid="job-title"]','.jobTitle','.job-title','h1','h2'];
-                    for (const s of sels) {
-                        const el = document.querySelector(s);
-                        if (el?.textContent?.trim()) return el.textContent.trim();
-                    }
-                    return document.title.split('|')[0].trim() || 'Unknown Role';
-                }"""
-            )
+        # Single evaluate call for all three fields — saves 2 async round-trips
+        scraped = await page.evaluate("""() => {
+            const first = (sels, maxLen) => {
+                for (const s of sels) {
+                    const el = document.querySelector(s);
+                    const txt = (el?.textContent || el?.innerText || '').trim();
+                    if (txt && (!maxLen || txt.length < maxLen)) return txt;
+                }
+                return null;
+            };
+            const titleSels = ['h1.job-title','[data-testid="job-title"]','.jobTitle','.job-title','h1','h2'];
+            const companySels = ['[data-testid="company-name"]','.company-name','.employer-name','.org-name','h2','h3'];
+            const descSels = ['#job-description','.job-description','.jobDescription',
+                              '[data-testid="job-description"]','article','main section','main'];
+            return {
+                title:   first(titleSels)       || document.title.split('|')[0].trim() || 'Unknown Role',
+                company: first(companySels, 120) || 'Unknown Company',
+                description: (first(descSels) || document.body.innerText || '').slice(0, 5000),
+            };
+        }""")
 
-            company: str = await page.evaluate(
-                """() => {
-                    const sels = ['[data-testid="company-name"]','.company-name','.employer-name','.org-name','h2','h3'];
-                    for (const s of sels) {
-                        const el = document.querySelector(s);
-                        const txt = el?.textContent?.trim();
-                        if (txt && txt.length < 120) return txt;
-                    }
-                    return 'Unknown Company';
-                }"""
-            )
+        raw_html = await page.content()
+        await ctx.close()
+        ctx = None
 
-            description: str = await page.evaluate(
-                """() => {
-                    const sels = ['#job-description','.job-description','.jobDescription',
-                                  '[data-testid="job-description"]','article','main section','main'];
-                    for (const s of sels) {
-                        const el = document.querySelector(s);
-                        const txt = el?.innerText?.trim();
-                        if (txt && txt.length > 100) return txt.slice(0, 5000);
-                    }
-                    return document.body.innerText.slice(0, 5000);
-                }"""
-            )
-
-            raw_html = await page.content()
-            await browser.close()
+        title = scraped["title"]
+        company = scraped["company"]
+        description = scraped["description"]
 
         logs = _log(logs, f"Scraped: '{title}' @ '{company}'")
         return {
@@ -367,6 +384,12 @@ async def node_scrape(state: PipelineState) -> dict[str, Any]:
         playwright_error = f"ANTI-BOT BLOCKED: {exc}"
     except Exception as exc:
         playwright_error = f"SCRAPE FAILED ({type(exc).__name__}): {exc}"
+    finally:
+        if ctx:
+            try:
+                await ctx.close()
+            except Exception:
+                pass
 
     logs = _log(logs, f"{playwright_error} — trying Jina fallback")
 
@@ -428,8 +451,7 @@ async def node_gatekeeper(state: PipelineState) -> dict[str, Any]:
             label="Gatekeeper",
         )
     except Exception as exc:
-        # Groq sometimes rejects the model output with 'tool_use_failed' even though
-        # the model generated a valid answer. The actual JSON is in 'failed_generation'.
+        # Groq sometimes rejects output with 'tool_use_failed'; recover from failed_generation field
         import re as _re, json as _json
         err_str = str(exc)
         if "tool_use_failed" in err_str and "failed_generation" in err_str:
@@ -508,7 +530,6 @@ async def node_strategist(state: PipelineState) -> dict[str, Any]:
         cv_text = get_cv_text(fallback_cv_id)
         return {**state, "selected_cv_id": fallback_cv_id, "cv_text": cv_text, "logs": logs}
 
-    # Validate the returned CV id against active CVs; fall back if hallucinated
     valid_ids = {c.id for c in active_cvs}
     chosen_id = result.selected_cv if result.selected_cv in valid_ids else fallback_cv_id
     cv_text = get_cv_text(chosen_id)
@@ -532,7 +553,8 @@ async def node_recon_outreach(state: PipelineState) -> dict[str, Any]:
             f'{company} (founder OR CTO OR "engineering manager" OR "hiring manager") '
             "site:linkedin.com/in"
         )
-        raw = tavily.search(query, max_results=5)
+        # asyncio.to_thread prevents the sync Tavily call from blocking the event loop
+        raw = await asyncio.to_thread(tavily.search, query, max_results=5)
         results = raw.get("results", [])
         if results:
             search_results_text = "\n".join(
@@ -604,44 +626,37 @@ async def node_recon_outreach(state: PipelineState) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# NODE 5 · Persistence  —  openpyxl
+# NODE 5 · Persistence  —  SQLite
 # ---------------------------------------------------------------------------
 
 async def node_persistence(state: PipelineState) -> dict[str, Any]:
     logs = list(state.get("logs", []))
-    logs = _log(logs, "Persistence: writing lead to Excel…")
-
-    if XLSX_PATH.exists():
-        wb = openpyxl.load_workbook(XLSX_PATH)
-        ws = wb.active
-    else:
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Pipeline"
-        for col_idx, header in enumerate(XLSX_HEADERS, start=1):
-            cell = ws.cell(row=1, column=col_idx, value=header)
-            cell.font = Font(bold=True, color="FFFFFF", name="Calibri", size=11)
-            cell.fill = PatternFill(fill_type="solid", start_color="1E3A5F")
-            cell.alignment = Alignment(horizontal="center", vertical="center")
-        ws.row_dimensions[1].height = 20
-        ws.freeze_panes = "A2"
+    logs = _log(logs, "Persistence: writing lead to database…")
 
     job = state.get("extracted_job", {})
     persona = state.get("target_persona", {})
 
-    ws.append([
-        job.get("company", ""),
-        job.get("title", ""),
-        state.get("job_url", ""),
-        persona.get("name", ""),
-        persona.get("linkedin_url", ""),
-        ", ".join(state.get("core_technologies", [])),
-        state.get("selected_cv_id", ""),
-        state.get("dm_draft", ""),
-        "Awaiting Review",
-        datetime.now().strftime("%Y-%m-%d %H:%M"),
-    ])
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO leads (
+                company, role, job_url, target_name, target_linkedin,
+                tech_stack, cv_id, dm_draft, status, date_added
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                job.get("company", ""),
+                job.get("title", ""),
+                state.get("job_url", ""),
+                persona.get("name", ""),
+                persona.get("linkedin_url", ""),
+                ", ".join(state.get("core_technologies", [])),
+                state.get("selected_cv_id", ""),
+                state.get("dm_draft", ""),
+                "Awaiting Review",
+                datetime.now().strftime("%Y-%m-%d %H:%M"),
+            ),
+        )
 
-    wb.save(XLSX_PATH)
     logs = _log(logs, f"Lead saved: {job.get('company', '')} — {job.get('title', '')}")
     return {**state, "logs": logs}

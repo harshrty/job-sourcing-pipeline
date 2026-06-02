@@ -25,6 +25,21 @@ if [[ ! -f "$ROOT/.env" ]]; then
     exit 1
 fi
 
+# shellcheck source=/dev/null
+source "$ROOT/.env"
+
+# ── Required env var validation ───────────────────────────────────────────────
+missing=()
+for v in GROQ_API_KEY GOOGLE_API_KEY TAVILY_API_KEY; do
+    [[ -z "${!v:-}" ]] && missing+=("$v")
+done
+if [[ ${#missing[@]} -gt 0 ]]; then
+    err "Missing required env vars: ${missing[*]}"
+    err "Fill them in $ROOT/.env, then re-run."
+    exit 1
+fi
+ok "All required API keys present"
+
 # ── Backend setup ─────────────────────────────────────────────────────────────
 log "Setting up Python virtual environment…"
 cd "$BACKEND"
@@ -37,7 +52,7 @@ fi
 # shellcheck source=/dev/null
 source .venv/bin/activate
 pip install --quiet --upgrade pip
-pip install --quiet -r requirements.txt
+pip install --quiet -r requirements.txt || { err "pip install failed"; exit 1; }
 ok "Python dependencies installed"
 
 log "Installing Playwright Chromium browser…"
@@ -51,9 +66,19 @@ log "Installing Node.js dependencies…"
 cd "$FRONTEND"
 
 if [[ ! -d "node_modules" ]]; then
-    npm install --silent
+    npm install --silent || { err "npm install failed"; exit 1; }
 fi
 ok "Node dependencies installed"
+
+# ── Cleanup handler — kills the entire process group ─────────────────────────
+cleanup() {
+    echo ""
+    log "Shutting down all processes…"
+    # Kill all processes in this script's process group (includes Chromium children)
+    kill 0 2>/dev/null || true
+    ok "All stopped. Goodbye."
+}
+trap cleanup INT TERM EXIT
 
 # ── Launch all three processes ────────────────────────────────────────────────
 log "Launching servers + monitor agent…"
@@ -62,25 +87,35 @@ log "Launching servers + monitor agent…"
 (
     cd "$BACKEND"
     source .venv/bin/activate
-    uvicorn main:app --reload --host 0.0.0.0 --port 8000 2>&1 | sed "s/^/${CYAN}[backend]${NC} /"
+    uvicorn main:app --reload --host 0.0.0.0 --port 8000 2>&1 | sed "s/^/$(printf "${CYAN}")[backend]$(printf "${NC}") /"
 ) &
-BACKEND_PID=$!
 
 # 2. React frontend
 (
     cd "$FRONTEND"
-    npm run dev 2>&1 | sed "s/^/${GREEN}[frontend]${NC} /"
+    npm run dev 2>&1 | sed "s/^/$(printf "${GREEN}")[frontend]$(printf "${NC}") /"
 ) &
-FRONTEND_PID=$!
 
-# 3. Monitor agent — starts after a short delay so the backend is up first
+# ── Backend health check before continuing ────────────────────────────────────
+log "Waiting for backend to be healthy…"
+for i in $(seq 1 20); do
+    if curl -sf http://localhost:8000/health > /dev/null 2>&1; then
+        ok "Backend healthy"
+        break
+    fi
+    if [[ $i -eq 20 ]]; then
+        err "Backend did not start in time. Check logs above."
+        exit 1
+    fi
+    sleep 1
+done
+
+# 3. Monitor agent — starts after backend is confirmed healthy
 (
-    sleep 5
     cd "$BACKEND"
     source .venv/bin/activate
-    python monitor_agent.py 2>&1 | sed "s/^/${YELLOW}[monitor]${NC} /"
+    python monitor_agent.py 2>&1 | sed "s/^/$(printf "${YELLOW}")[monitor]$(printf "${NC}") /"
 ) &
-MONITOR_PID=$!
 
 echo ""
 echo -e "${GREEN}${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
@@ -93,14 +128,4 @@ echo ""
 echo "  Press Ctrl+C to stop everything."
 echo ""
 
-cleanup() {
-    echo ""
-    log "Shutting down all processes…"
-    kill "$BACKEND_PID" "$FRONTEND_PID" "$MONITOR_PID" 2>/dev/null || true
-    wait "$BACKEND_PID" "$FRONTEND_PID" "$MONITOR_PID" 2>/dev/null || true
-    ok "All stopped. Goodbye."
-}
-
-trap cleanup INT TERM
-
-wait "$BACKEND_PID" "$FRONTEND_PID" "$MONITOR_PID"
+wait

@@ -10,6 +10,7 @@ from typing import Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from config import AppConfig
 
+from url_utils import normalize_url
 from .base import (
     human_scroll,
     is_blocked,
@@ -39,7 +40,8 @@ _JOB_URL_RE = re.compile(r"https://(?:www\.|in\.)?linkedin\.com/jobs/view/\d+")
 
 def _normalise(url: str) -> str:
     m = _JOB_URL_RE.search(url)
-    return m.group(0) if m else url.split("?")[0]
+    base = m.group(0) if m else url.split("?")[0]
+    return normalize_url(base)
 
 
 async def scrape_linkedin(

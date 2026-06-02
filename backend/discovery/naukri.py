@@ -61,7 +61,7 @@ async def scrape_naukri(
             break
         logs.append(f"[Naukri] Tavily: {query[:70]}…")
         try:
-            results = client.search(query, max_results=10)
+            results = await asyncio.to_thread(client.search, query, max_results=10)
             found = 0
             for r in results.get("results", []):
                 url = r.get("url", "")

@@ -3,6 +3,7 @@ import { Dashboard } from './components/Dashboard';
 import { LogViewer } from './components/LogViewer';
 import { PipelineControls } from './components/PipelineControls';
 import { SettingsModal } from './components/SettingsModal';
+import { ToastContainer } from './components/ToastContainer';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -16,6 +17,7 @@ export default function App() {
       <div className="min-h-screen bg-gray-950 text-white">
         <PipelineControls />
         <SettingsModal />
+        <ToastContainer />
 
         <main className="mx-auto max-w-7xl px-6 py-8">
           <LogViewer />
