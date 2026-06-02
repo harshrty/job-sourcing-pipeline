@@ -15,3 +15,8 @@ class PipelineState(TypedDict):
     pre_fetched_title: str       # Tavily result title, set during discovery for bot-blocked sites
     pre_fetched_content: str     # Tavily result snippet, used to skip Playwright scraping
     cv_text: str                 # extracted text of selected CV, populated by node_strategist
+    # ── Matching signals (set by node_gatekeeper) ─────────────────────────────
+    match_score: int             # 1–10 composite score; 0 = not yet evaluated
+    match_verdict: str           # "strong" | "good" | "weak" | "reject" | ""
+    matched_techs: list[str]     # job skills that overlap with user's CV + tech_stack
+    job_structured: dict         # extracted facts: experience_years, role_level, work_mode, skills

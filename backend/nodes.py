@@ -173,6 +173,16 @@ async def close_browser() -> None:
 # Rotation-aware LLM caller
 # ---------------------------------------------------------------------------
 
+def _parse_retry_after(err_str: str) -> float | None:
+    """Extract suggested wait time in seconds from a rate-limit error message."""
+    import re as _re
+    # Groq returns "Please try again in 3.55s"
+    m = _re.search(r"try again in ([\d.]+)s", err_str)
+    if m:
+        return float(m.group(1)) + 0.5  # small buffer
+    return None
+
+
 async def _call_with_rotation(
     pool: KeyPool,
     schema: type,
@@ -182,34 +192,44 @@ async def _call_with_rotation(
     label: str,
 ) -> tuple[Any, list[str]]:
     """
-    Tries each key in the pool in order.
-    On a rate-limit/quota error it rotates to the next key and retries.
-    On any other exception it re-raises immediately.
-    If every key is exhausted it raises the last rate-limit exception.
+    Tries each key in the pool with exponential backoff on rate limits.
+    Each key gets up to 3 attempts with backoff before rotating.
+    If every key is exhausted, raises the last rate-limit exception.
     """
     last_exc: Exception | None = None
+    max_attempts = len(pool) * 3  # 3 retries per key
 
-    for attempt in range(len(pool)):
+    for attempt in range(max_attempts):
+        key_idx = attempt // 3  # which key to use
+        retry_within_key = attempt % 3  # 0, 1, 2 retries on same key
+
+        # Rotate to the right key for this attempt
+        if retry_within_key == 0 and attempt > 0:
+            await pool.rotate()
+
         try:
             result = await make_llm(pool.current).with_structured_output(schema).ainvoke(messages)
             if attempt > 0:
-                logs = _log(logs, f"{label}: succeeded on key slot {attempt + 1}")
+                logs = _log(logs, f"{label}: succeeded (attempt {attempt + 1})")
             return result, logs
         except Exception as exc:
             if pool.is_rate_limit(exc):
                 last_exc = exc
-                if attempt < len(pool) - 1:
-                    await pool.rotate()
-                    logs = _log(
-                        logs,
-                        f"{label}: rate limit on key {attempt + 1}/{len(pool)} — rotating…",
-                    )
+                # Extract retry-after from error, otherwise exponential backoff
+                wait = _parse_retry_after(str(exc)) or (2 ** retry_within_key)
+                wait = min(wait, 20)  # cap at 20 seconds
+                logs = _log(
+                    logs,
+                    f"{label}: rate limit (attempt {attempt + 1}/{max_attempts}) — "
+                    f"waiting {wait:.1f}s…",
+                )
+                await asyncio.sleep(wait)
             else:
                 raise  # non-quota error — surface immediately
 
     raise RuntimeError(
-        f"{label}: all {len(pool)} key(s) hit their quota. "
-        f"Add more keys or wait for the daily reset. Last error: {last_exc}"
+        f"{label}: all {len(pool)} key(s) exhausted after {max_attempts} attempts. "
+        f"Last error: {last_exc}"
     ) from last_exc
 
 
@@ -405,7 +425,26 @@ async def node_scrape(state: PipelineState) -> dict[str, Any]:
             "logs": logs,
         }
 
-    logs = _log(logs, "Jina fallback also failed — marking as scrape error")
+    # Both Playwright and Jina failed. For LinkedIn jobs we still have
+    # the discovery-time title ("Role at Company - LinkedIn") — use it
+    # as a minimal description so the gatekeeper can at least score role_relevance.
+    pre_title = state.get("pre_fetched_title", "")
+    if pre_title and pre_title != "Unknown Role":
+        title, company = _parse_tavily_title(pre_title, url)
+        description = (
+            f"Job title: {title}\nCompany: {company}\n"
+            f"Source: {url}\n"
+            f"(Full description could not be fetched — scoring from title only.)"
+        )
+        logs = _log(logs, f"Using title-only fallback: '{title}' @ '{company}'")
+        return {
+            **state,
+            "raw_html": "",
+            "extracted_job": {"title": title, "company": company, "description": description},
+            "logs": logs,
+        }
+
+    logs = _log(logs, "All scraping strategies failed — dropping job")
     return {
         **state,
         "raw_html": "",
@@ -420,22 +459,60 @@ async def node_scrape(state: PipelineState) -> dict[str, Any]:
 # NODE 2 · Gatekeeper  —  Groq / llama-3.1-8b-instant
 # ---------------------------------------------------------------------------
 
+def _compute_matched_techs(
+    required_skills: list[str],
+    configured_stack: list[str],
+    cv_text: str,
+) -> list[str]:
+    """Skills from required_skills that appear in the user's configured stack or CV text."""
+    pool = {t.lower() for t in configured_stack}
+    cv_lower = cv_text.lower()
+    return [s for s in required_skills if s.lower() in pool or s.lower() in cv_lower]
+
+
+def _empty_match_state(state: dict, reason: str = "", logs: list = None) -> dict:
+    """Return state with all gatekeeper fields zeroed out (for error/skip paths)."""
+    return {
+        **state,
+        "is_match": False,
+        "rejection_reason": reason,
+        "match_score": 0,
+        "match_verdict": "reject",
+        "matched_techs": [],
+        "job_structured": {},
+        "core_technologies": [],
+        "logs": logs if logs is not None else state.get("logs", []),
+    }
+
+
 async def node_gatekeeper(state: PipelineState) -> dict[str, Any]:
     logs = list(state.get("logs", []))
     job = state.get("extracted_job", {})
 
     if job.get("title") == "ERROR" or not job.get("description"):
         logs = _log(logs, "Gatekeeper: skipped — scrape failure upstream")
-        return {**state, "is_match": False, "logs": logs}
+        return _empty_match_state(state, "Scraping failed upstream", logs)
 
     cfg = load_config()
-    gatekeeper_prompt = build_gatekeeper_prompt(cfg.tech_stack, cfg.experience_label)
-    logs = _log(logs, f"Gatekeeper [Groq llama-3.1-8b-instant, {len(_groq())} key(s)]: evaluating…")
+
+    # Pass primary active CV text so gatekeeper can compare skills against actual CV
+    active_cvs = [c for c in cfg.cvs if c.is_active]
+    primary_cv_id = active_cvs[0].id if active_cvs else "cv_0"
+    cv_snippet = get_cv_text(primary_cv_id)
+
+    gatekeeper_prompt = build_gatekeeper_prompt(
+        cfg.tech_stack, cfg.experience_label, cv_snippet
+    )
+    logs = _log(
+        logs,
+        f"Gatekeeper [Groq llama-3.1-8b-instant, {len(_groq())} key(s)]: "
+        f"scoring (cv={'yes' if cv_snippet.strip() else 'none'})…",
+    )
 
     job_text = (
         f"Title: {job.get('title', '')}\n"
         f"Company: {job.get('company', '')}\n"
-        f"Description:\n{job.get('description', '')[:3000]}"
+        f"Description:\n{job.get('description', '')[:5000]}"
     )
 
     try:
@@ -451,7 +528,7 @@ async def node_gatekeeper(state: PipelineState) -> dict[str, Any]:
             label="Gatekeeper",
         )
     except Exception as exc:
-        # Groq sometimes rejects output with 'tool_use_failed'; recover from failed_generation field
+        # Groq 'tool_use_failed' recovery — extract answer from failed_generation field
         import re as _re, json as _json
         err_str = str(exc)
         if "tool_use_failed" in err_str and "failed_generation" in err_str:
@@ -462,28 +539,55 @@ async def node_gatekeeper(state: PipelineState) -> dict[str, Any]:
                 try:
                     data = _json.loads(raw)
                     is_match = bool(data.get("is_match"))
-                    verdict = "MATCH" if is_match else "REJECTED"
-                    logs = _log(logs, f"Gatekeeper {verdict} (recovered): {data.get('reason', '')}")
+                    score = int(data.get("match_score", 5 if is_match else 2))
+                    verdict = data.get("match_verdict", "good" if is_match else "reject")
+                    recovered_skills = data.get("tech_stack", [])
+                    matched = _compute_matched_techs(recovered_skills, cfg.tech_stack, cv_snippet)
+                    logs = _log(
+                        logs,
+                        f"Gatekeeper {verdict.upper()} (recovered, score={score}): "
+                        f"{data.get('reason', '')}",
+                    )
                     return {
                         **state,
                         "is_match": is_match,
                         "rejection_reason": "" if is_match else data.get("reason", ""),
-                        "core_technologies": data.get("tech_stack", []),
+                        "core_technologies": recovered_skills,
+                        "match_score": score,
+                        "match_verdict": verdict,
+                        "matched_techs": matched,
+                        "job_structured": data.get("job_structured", {}),
                         "logs": logs,
                     }
                 except Exception:
                     pass
         logs = _log(logs, f"Gatekeeper FAILED: {exc}")
-        return {**state, "is_match": False, "rejection_reason": str(exc), "logs": logs}
+        return _empty_match_state(state, str(exc), logs)
 
-    verdict = "MATCH" if result.is_match else "REJECTED"
-    logs = _log(logs, f"Gatekeeper {verdict}: {result.reason}")
+    # ── Happy path ────────────────────────────────────────────────────────────
+    score = result.match_score
+    verdict = result.match_verdict
+    required_skills = result.tech_stack
+    matched = _compute_matched_techs(required_skills, cfg.tech_stack, cv_snippet)
+
+    logs = _log(
+        logs,
+        f"Gatekeeper {verdict.upper()} (score={score} | "
+        f"exp={result.experience_fit} tech={result.tech_overlap} "
+        f"rel={result.role_relevance}): {result.reason}",
+    )
+
+    job_structured_dict = result.job_structured.model_dump() if result.job_structured else {}
 
     return {
         **state,
         "is_match": result.is_match,
         "rejection_reason": "" if result.is_match else result.reason,
-        "core_technologies": result.tech_stack,
+        "core_technologies": required_skills,
+        "match_score": score,
+        "match_verdict": verdict,
+        "matched_techs": matched,
+        "job_structured": job_structured_dict,
         "logs": logs,
     }
 
@@ -572,13 +676,17 @@ async def node_recon_outreach(state: PipelineState) -> dict[str, Any]:
         logs = _log(logs, f"Tavily error ({type(exc).__name__}): {exc} — continuing")
 
     job = state.get("extracted_job", {})
-    techs = state.get("core_technologies", [])
+    # Prefer matched_techs (candidate skills that the job specifically requires)
+    # over core_technologies (all skills mentioned in the job)
+    matched_techs = state.get("matched_techs") or []
+    techs = matched_techs if matched_techs else state.get("core_technologies", [])
     cv_id = state.get("selected_cv_id", "")
 
     prompt = (
         f"Company: {company}\n"
         f"Role: {job.get('title', '')}\n"
-        f"Core technologies: {', '.join(techs)}\n"
+        f"Matched technologies (candidate skills the job requires): "
+        f"{', '.join(techs) if techs else 'not specified'}\n"
         f"CV profile selected: {cv_id}\n\n"
         f"LinkedIn search results:\n{search_results_text}\n\n"
         f"Job description excerpt:\n{job.get('description', '')[:1000]}"
@@ -631,7 +739,14 @@ async def node_recon_outreach(state: PipelineState) -> dict[str, Any]:
 
 async def node_persistence(state: PipelineState) -> dict[str, Any]:
     logs = list(state.get("logs", []))
-    logs = _log(logs, "Persistence: writing lead to database…")
+    verdict = state.get("match_verdict", "")
+    score = state.get("match_score", 0)
+
+    # Map verdict tier → human-readable status for the dashboard
+    _STATUS = {"strong": "Awaiting Review", "good": "Good Match", "weak": "Weak Match"}
+    status = _STATUS.get(verdict, "Awaiting Review")
+
+    logs = _log(logs, f"Persistence: writing lead [{status}, score={score}] to database…")
 
     job = state.get("extracted_job", {})
     persona = state.get("target_persona", {})
@@ -641,8 +756,9 @@ async def node_persistence(state: PipelineState) -> dict[str, Any]:
             """
             INSERT INTO leads (
                 company, role, job_url, target_name, target_linkedin,
-                tech_stack, cv_id, dm_draft, status, date_added
-            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                tech_stack, cv_id, dm_draft, status,
+                match_score, match_verdict, date_added
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 job.get("company", ""),
@@ -653,10 +769,12 @@ async def node_persistence(state: PipelineState) -> dict[str, Any]:
                 ", ".join(state.get("core_technologies", [])),
                 state.get("selected_cv_id", ""),
                 state.get("dm_draft", ""),
-                "Awaiting Review",
+                status,
+                score,
+                verdict,
                 datetime.now().strftime("%Y-%m-%d %H:%M"),
             ),
         )
 
-    logs = _log(logs, f"Lead saved: {job.get('company', '')} — {job.get('title', '')}")
+    logs = _log(logs, f"Lead saved: {job.get('company', '')} — {job.get('title', '')} [{status}]")
     return {**state, "logs": logs}

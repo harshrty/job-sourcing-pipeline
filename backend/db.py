@@ -2,7 +2,7 @@
 SQLite data store for the job sourcing pipeline.
 
 Replaces:
-  - seen_urls.json  →  seen_urls table  (dedup + 90-day expiry)
+  - seen_urls.json  →  seen_urls table  (dedup + verdict-aware TTL)
   - Excel leads     →  leads table      (paginated, filterable, persisted DM edits)
 """
 import json
@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS seen_urls (
     url       TEXT PRIMARY KEY,
     added_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S','now')),
     source    TEXT NOT NULL DEFAULT 'unknown',
-    title     TEXT NOT NULL DEFAULT ''
+    title     TEXT NOT NULL DEFAULT '',
+    verdict   TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS leads (
@@ -33,6 +34,8 @@ CREATE TABLE IF NOT EXISTS leads (
     dm_draft        TEXT NOT NULL DEFAULT '',
     dm_edited       TEXT NOT NULL DEFAULT '',
     status          TEXT NOT NULL DEFAULT 'Awaiting Review',
+    match_score     INTEGER NOT NULL DEFAULT 0,
+    match_verdict   TEXT NOT NULL DEFAULT '',
     date_added      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M','now')),
     updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S','now'))
 );
@@ -65,52 +68,87 @@ def init_db() -> None:
     """Create tables + indexes, run one-time migrations, prune stale seen_urls."""
     with get_db() as conn:
         conn.executescript(_SCHEMA)
-    _migrate_seen_urls_json()
+    _migrate_add_match_columns()
+    _migrate_seen_verdict_column()
     prune_seen_urls()
 
 
+def _migrate_add_match_columns() -> None:
+    """Idempotent: add match_score and match_verdict to leads if absent."""
+    with get_db() as conn:
+        for stmt in (
+            "ALTER TABLE leads ADD COLUMN match_score INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE leads ADD COLUMN match_verdict TEXT NOT NULL DEFAULT ''",
+        ):
+            try:
+                conn.execute(stmt)
+            except Exception:
+                pass
+
+
+def _migrate_seen_verdict_column() -> None:
+    """Idempotent: add verdict column to seen_urls if absent."""
+    with get_db() as conn:
+        try:
+            conn.execute("ALTER TABLE seen_urls ADD COLUMN verdict TEXT NOT NULL DEFAULT ''")
+        except Exception:
+            pass
+
+
 def prune_seen_urls() -> None:
-    """Delete seen_urls entries older than 90 days so the table stays bounded."""
+    """
+    Verdict-aware TTL:
+      - Matched jobs (strong/good/weak): kept 30 days — already saved as leads
+      - Rejected / errors / no verdict: kept 7 days — re-evaluate with improved gatekeeper
+    """
     with get_db() as conn:
         conn.execute(
-            "DELETE FROM seen_urls WHERE added_at < datetime('now', '-90 days')"
+            """DELETE FROM seen_urls WHERE
+               (verdict IN ('strong','good','weak') AND added_at < datetime('now','-30 days'))
+               OR
+               (verdict NOT IN ('strong','good','weak') AND added_at < datetime('now','-7 days'))
+            """
+        )
+
+
+def is_seen(url: str) -> bool:
+    """
+    Return True if the URL was processed recently enough to skip.
+    Matched jobs are blocked for 30 days; rejected/unknown blocked for 7 days.
+    """
+    with get_db() as conn:
+        row = conn.execute(
+            """SELECT 1 FROM seen_urls WHERE url=?
+               AND (
+                 (verdict IN ('strong','good','weak') AND added_at > datetime('now','-30 days'))
+                 OR
+                 (verdict NOT IN ('strong','good','weak') AND added_at > datetime('now','-7 days'))
+               )""",
+            (url,),
+        ).fetchone()
+    return row is not None
+
+
+def mark_seen(url: str, source: str = "unknown", title: str = "", verdict: str = "") -> None:
+    """Insert or update a URL in seen_urls with its outcome verdict."""
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO seen_urls(url, source, title, verdict)
+               VALUES (?,?,?,?)
+               ON CONFLICT(url) DO UPDATE SET
+                 verdict  = excluded.verdict,
+                 added_at = strftime('%Y-%m-%dT%H:%M:%S','now')""",
+            (url, source, title, verdict),
         )
 
 
 def _infer_source(url: str) -> str:
-    if "linkedin.com" in url:
-        return "linkedin"
-    if "naukri.com" in url:
-        return "naukri"
-    if "wellfound.com" in url:
-        return "wellfound"
-    if "remoteok.com" in url:
-        return "remoteok"
-    if "workatastartup.com" in url:
-        return "ycombinator"
-    if "adzuna.com" in url:
-        return "adzuna"
-    if "indeed.co.in" in url:
-        return "indeed"
-    if "internshala.com" in url:
-        return "internshala"
+    if "linkedin.com" in url:   return "linkedin"
+    if "naukri.com" in url:     return "naukri"
+    if "wellfound.com" in url:  return "wellfound"
+    if "remoteok.com" in url:   return "remoteok"
+    if "workatastartup.com" in url: return "ycombinator"
+    if "adzuna.com" in url:     return "adzuna"
+    if "indeed.co.in" in url:   return "indeed"
+    if "internshala.com" in url: return "internshala"
     return "unknown"
-
-
-def _migrate_seen_urls_json() -> None:
-    """One-time import from seen_urls.json if seen_urls table is still empty."""
-    json_path = DB_PATH.parent / "seen_urls.json"
-    if not json_path.exists():
-        return
-    with get_db() as conn:
-        count = conn.execute("SELECT COUNT(*) FROM seen_urls").fetchone()[0]
-        if count > 0:
-            return
-        try:
-            urls: list[str] = json.loads(json_path.read_text())
-            conn.executemany(
-                "INSERT OR IGNORE INTO seen_urls(url, source) VALUES (?,?)",
-                [(u, _infer_source(u)) for u in urls],
-            )
-        except Exception:
-            pass

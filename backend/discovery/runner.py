@@ -3,16 +3,15 @@ Discovery runner — orchestrates all 8 platform scrapers, deduplicates URLs,
 and feeds each new URL through the existing compiled_graph pipeline.
 """
 import asyncio
-import json
 import os
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from typing import Optional
 
-SEEN_URLS_PATH = Path(__file__).parent.parent / "seen_urls.json"
-MAX_PER_PLATFORM = 25
-_PROCESS_SEM = asyncio.Semaphore(5)  # max 5 concurrent pipeline runs
+MAX_PER_PLATFORM = 50
+# Groq free tier: 6000 TPM. Each gatekeeper call uses ~1200-1600 tokens.
+# Safe concurrency: 6000 / 1600 ≈ 3.75 → use 3 to stay well under the limit.
+_PROCESS_SEM = asyncio.Semaphore(3)
 
 
 @dataclass
@@ -35,52 +34,28 @@ def get_status() -> DiscoveryStatus:
     return _status
 
 
-def _load_seen() -> set[str]:
-    if SEEN_URLS_PATH.exists():
-        try:
-            return set(json.loads(SEEN_URLS_PATH.read_text()))
-        except Exception:
-            pass
-    return set()
-
-
-def _save_seen(seen: set[str]) -> None:
-    try:
-        SEEN_URLS_PATH.write_text(json.dumps(sorted(seen)))
-    except Exception:
-        pass
-
-
 def _log(msg: str) -> None:
     ts = datetime.now().strftime("%H:%M:%S")
     line = f"[{ts}] {msg}"
     _status.logs.append(line)
-    if len(_status.logs) > 200:
-        _status.logs = _status.logs[-200:]
+    if len(_status.logs) > 300:
+        _status.logs = _status.logs[-300:]
 
 
 def _infer_source(url: str) -> str:
-    if "linkedin.com" in url:
-        return "linkedin"
-    if "naukri.com" in url:
-        return "naukri"
-    if "wellfound.com" in url:
-        return "wellfound"
-    if "remoteok.com" in url:
-        return "remoteok"
-    if "workatastartup.com" in url:
-        return "ycombinator"
-    if "adzuna.com" in url:
-        return "adzuna"
-    if "indeed.co.in" in url:
-        return "indeed"
-    if "internshala.com" in url:
-        return "internshala"
+    if "linkedin.com" in url:       return "linkedin"
+    if "naukri.com" in url:         return "naukri"
+    if "wellfound.com" in url:      return "wellfound"
+    if "remoteok.com" in url:       return "remoteok"
+    if "workatastartup.com" in url: return "ycombinator"
+    if "adzuna.com" in url:         return "adzuna"
+    if "indeed.co.in" in url:       return "indeed"
+    if "internshala.com" in url:    return "internshala"
     return "unknown"
 
 
 async def _enrich_snippet(job: dict, tavily_key: str) -> dict:
-    """Fetch fuller content via Tavily for short snippets (skip LinkedIn — blocks)."""
+    """Fetch fuller content via Tavily for short snippets (skip LinkedIn)."""
     if len(job.get("snippet", "")) >= 300:
         return job
     if "linkedin.com" in job["url"]:
@@ -97,17 +72,19 @@ async def _enrich_snippet(job: dict, tavily_key: str) -> dict:
     return job
 
 
-async def _process_one(
-    job: dict,
-    seen: set[str],
-    compiled_graph,
-    PipelineState,
-) -> bool:
-    """Process a single job through the pipeline. Returns True if matched."""
+async def _process_one(job: dict, compiled_graph, PipelineState) -> bool:
+    """Process a single job through the pipeline. Writes verdict to seen_urls."""
+    from db import mark_seen, is_seen
+    from url_utils import normalize_url
+
     async with _PROCESS_SEM:
-        from url_utils import normalize_url
         url = job["url"]
         norm = normalize_url(url)
+
+        # Double-check under semaphore — another concurrent task may have just processed it
+        if is_seen(norm):
+            return False
+
         _log(f"Processing: {url}")
         initial_state: PipelineState = {
             "job_url": url,
@@ -123,22 +100,30 @@ async def _process_one(
             "pre_fetched_title": job.get("title", ""),
             "pre_fetched_content": job.get("snippet", ""),
             "cv_text": "",
+            "match_score": 0,
+            "match_verdict": "",
+            "matched_techs": [],
+            "job_structured": {},
         }
         try:
             result = await compiled_graph.ainvoke(initial_state)
-            seen.add(norm)
+            verdict = result.get("match_verdict", "reject")
+            mark_seen(norm, source=_infer_source(norm), title=job.get("title", ""), verdict=verdict)
             _status.processed += 1
+
             if result.get("is_match"):
                 _status.matched += 1
                 extracted = result.get("extracted_job", {})
-                _log(f"  MATCH: {extracted.get('title', '?')} @ {extracted.get('company', '?')}")
+                score = result.get("match_score", 0)
+                _log(f"  {verdict.upper()} (score={score}): {extracted.get('title','?')} @ {extracted.get('company','?')}")
                 return True
             else:
-                _log(f"  Rejected: {result.get('rejection_reason', 'not a match')}")
+                reason = result.get("rejection_reason", "not a match")
+                _log(f"  Rejected: {reason}")
                 return False
         except Exception as exc:
             _log(f"  Pipeline error: {exc}")
-            seen.add(norm)
+            mark_seen(norm, source=_infer_source(norm), title=job.get("title", ""), verdict="error")
             _status.processed += 1
             return False
 
@@ -156,6 +141,7 @@ async def run_discovery() -> dict:
 
     try:
         from url_utils import normalize_url
+        from db import is_seen, prune_seen_urls
         from config import load_config
         from discovery.linkedin import scrape_linkedin
         from discovery.naukri import scrape_naukri
@@ -168,12 +154,14 @@ async def run_discovery() -> dict:
         from graph import compiled_graph
         from state import PipelineState
 
+        # Prune stale seen_urls before each run (rejected jobs expire after 7 days)
+        prune_seen_urls()
+
         cfg = load_config()
         _log(
             f"Discovery started — scanning LinkedIn, Naukri, Wellfound, "
             f"RemoteOK, YC WaaS, Adzuna, Indeed, Internshala | "
-            f"Cities: {', '.join(cfg.cities)} | "
-            f"Exp: {cfg.experience_label}"
+            f"Cities: {', '.join(cfg.cities)} | Exp: {cfg.experience_label}"
         )
 
         platform_logs: list[list[str]] = [[], [], [], [], [], [], [], []]
@@ -193,7 +181,7 @@ async def run_discovery() -> dict:
         for platform_log in platform_logs:
             _status.logs.extend(platform_log)
 
-        # Normalise all results to list[dict] with url/title/snippet
+        # Normalise all results
         all_jobs: list[dict] = []
         for r in results:
             if isinstance(r, Exception):
@@ -205,18 +193,18 @@ async def run_discovery() -> dict:
                     elif isinstance(item, dict) and item.get("url"):
                         all_jobs.append({**item, "url": normalize_url(item["url"])})
 
-        # Deduplicate by normalised URL
+        # Deduplicate by normalised URL within this batch
         seen_dedup: dict[str, dict] = {}
         for job in all_jobs:
-            url = job["url"]
-            if url not in seen_dedup:
-                seen_dedup[url] = job
+            u = job["url"]
+            if u not in seen_dedup:
+                seen_dedup[u] = job
         all_jobs = list(seen_dedup.values())
 
         _status.found = len(all_jobs)
         _log(f"Total URLs found: {_status.found}")
 
-        # Enrich short snippets via Tavily content fetch
+        # Snippet enrichment for short Tavily results
         tavily_key = os.getenv("TAVILY_API_KEY", "")
         if tavily_key:
             enrich_sem = asyncio.Semaphore(10)
@@ -225,28 +213,27 @@ async def run_discovery() -> dict:
                     return await _enrich_snippet(job, tavily_key)
             all_jobs = list(await asyncio.gather(*[_enrich_bounded(j) for j in all_jobs]))
 
-        seen = _load_seen()
-        new_jobs = [j for j in all_jobs if j["url"] not in seen]
+        # Filter out URLs already seen within their TTL window (SQLite lookup)
+        new_jobs = [j for j in all_jobs if not is_seen(j["url"])]
+
+        # Sort: jobs with snippets first (more context for gatekeeper)
+        new_jobs.sort(key=lambda j: len(j.get("snippet", "")), reverse=True)
+
         _status.new = len(new_jobs)
-        _log(f"New (unseen) URLs: {_status.new}")
+        _log(f"New (unseen) URLs: {_status.new} of {_status.found} total")
 
         if not new_jobs:
-            _log("No new jobs found — all already processed.")
+            _log("No new jobs found — all already processed recently.")
             _status.running = False
             _status.finished_at = datetime.now().isoformat(timespec="seconds")
             return {"status": "completed", "found": _status.found, "new": 0, "processed": 0, "matched": 0}
 
-        # Process all new jobs concurrently (bounded by _PROCESS_SEM = 5)
+        # Process all new jobs concurrently (bounded by _PROCESS_SEM)
         tasks = [
-            asyncio.create_task(
-                _process_one(job, seen, compiled_graph, PipelineState)
-            )
+            asyncio.create_task(_process_one(job, compiled_graph, PipelineState))
             for job in new_jobs
         ]
         await asyncio.gather(*tasks, return_exceptions=True)
-
-        # Write seen URLs once after all jobs processed
-        _save_seen(seen)
 
         _log(f"Discovery complete — {_status.processed} processed, {_status.matched} matched")
 

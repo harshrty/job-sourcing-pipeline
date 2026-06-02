@@ -22,3 +22,5 @@ frontend/dist/
 # Scrapling / misc
 backend/.scrapling/
 backend/pipeline.db
+.vexp/mcp.token
+.claude/settings.json.vexp-bak

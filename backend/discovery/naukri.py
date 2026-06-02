@@ -33,9 +33,11 @@ def _build_queries(config: "AppConfig") -> list[str]:
     for city in config.cities:
         city_lower = city.lower()
         for tech in config.tech_stack:
-            queries.append(f'"{tech.lower()}" "{exp}" {city_lower} site:naukri.com')
-        # Generic fresher/entry-level query per city
-        queries.append(f'"full stack" developer "{exp}" {city_lower} site:naukri.com')
+            # Unquoted — broader match; include exp phrase without quotes too
+            queries.append(f"{tech.lower()} developer {exp} years {city_lower} site:naukri.com")
+            queries.append(f"{tech.lower()} jobs fresher {city_lower} site:naukri.com")
+        queries.append(f"software developer fresher {city_lower} site:naukri.com")
+        queries.append(f"full stack developer {exp} years {city_lower} site:naukri.com")
     return queries
 
 
@@ -61,7 +63,7 @@ async def scrape_naukri(
             break
         logs.append(f"[Naukri] Tavily: {query[:70]}…")
         try:
-            results = await asyncio.to_thread(client.search, query, max_results=10)
+            results = await asyncio.to_thread(client.search, query, max_results=10, days=7)
             found = 0
             for r in results.get("results", []):
                 url = r.get("url", "")

@@ -13,6 +13,8 @@ export interface Lead {
   dm_draft: string;
   dm_edited: string;
   status: string;
+  match_score: number;
+  match_verdict: 'strong' | 'good' | 'weak' | 'reject' | '';
   date_added: string;
   updated_at: string;
 }
@@ -21,6 +23,8 @@ export interface TriggerResult {
   status: string;
   is_match: boolean;
   rejection_reason: string;
+  match_score: number;
+  match_verdict: string;
   logs: string[];
 }
 

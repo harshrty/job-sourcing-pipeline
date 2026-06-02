@@ -51,7 +51,7 @@ async def scrape_indeed(
             break
         logs.append(f"[Indeed] Tavily: {query[:65]}…")
         try:
-            results = await asyncio.to_thread(client.search, query, max_results=10)
+            results = await asyncio.to_thread(client.search, query, max_results=10, days=7)
             found = 0
             for r in results.get("results", []):
                 url = r.get("url", "")

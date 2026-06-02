@@ -173,6 +173,10 @@ async def trigger_pipeline(request: Request, payload: TriggerPayload):
         "pre_fetched_title": "",
         "pre_fetched_content": "",
         "cv_text": "",
+        "match_score": 0,
+        "match_verdict": "",
+        "matched_techs": [],
+        "job_structured": {},
     }
 
     try:
@@ -189,6 +193,8 @@ async def trigger_pipeline(request: Request, payload: TriggerPayload):
         "status": "completed",
         "is_match": result.get("is_match", False),
         "rejection_reason": result.get("rejection_reason", ""),
+        "match_score": result.get("match_score", 0),
+        "match_verdict": result.get("match_verdict", ""),
         "logs": result.get("logs", []),
     }
 
@@ -258,8 +264,7 @@ async def update_dm(lead_id: int, payload: DMPayload):
 
 
 @app.post("/api/discover")
-@limiter.limit("1/5minutes")
-async def discover_jobs(request: Request, _payload: DiscoverPayload = None):
+async def discover_jobs(_payload: DiscoverPayload = None):
     status = get_status()
     if status.running:
         return {"status": "already_running"}
